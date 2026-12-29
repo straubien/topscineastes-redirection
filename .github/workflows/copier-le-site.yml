@@ -1,0 +1,91 @@
+# Publie sur github.io une copie de travail du depot tops-cineastes.
+# Aucune cle ni jeton : le depot du site est public, on ne fait que le lire.
+name: Mettre la copie à jour
+
+on:
+  schedule:
+    - cron: '11,41 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: copie
+  cancel-in-progress: false
+
+jobs:
+  copier:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploiement.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Le site a-t-il change ?
+        id: source
+        run: |
+          version=$(git ls-remote https://github.com/straubien/tops-cineastes refs/heads/main | cut -f1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$version" = "$(cat derniere-version.txt 2>/dev/null)" ]; then
+            echo "copier=non" >> "$GITHUB_OUTPUT"
+          else
+            echo "copier=oui" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Lire le depot du site
+        if: steps.source.outputs.copier == 'oui'
+        uses: actions/checkout@v6
+        with:
+          repository: straubien/tops-cineastes
+          ref: ${{ steps.source.outputs.version }}
+          path: source
+          persist-credentials: false
+
+      - name: Construire le site (Jekyll)
+        if: steps.source.outputs.copier == 'oui'
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./source
+          destination: ./_site
+
+      - name: En faire la copie de travail
+        if: steps.source.outputs.copier == 'oui'
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" _site
+          node preparer-copie.js _site "$(git -C source log -1 --format=%cI)"
+
+      - if: steps.source.outputs.copier == 'oui'
+        uses: actions/configure-pages@v5
+
+      - if: steps.source.outputs.copier == 'oui'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ./_site
+
+      - name: Mettre en ligne
+        if: steps.source.outputs.copier == 'oui'
+        id: deploiement
+        uses: actions/deploy-pages@v4
+
+      # Note la version copiee. Une trace est aussi ecrite apres 30 jours sans
+      # changement : GitHub arrete les taches planifiees d'un depot public
+      # reste 60 jours sans activite.
+      - name: Noter la version copiee
+        run: |
+          echo "${{ steps.source.outputs.version }}" > derniere-version.txt
+          git add derniere-version.txt
+          age=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          if git diff --cached --quiet && [ "$age" -lt 30 ]; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "Copie de la version $(cut -c1-7 derniere-version.txt)"
+          git push
